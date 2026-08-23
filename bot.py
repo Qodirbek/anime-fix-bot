@@ -36,7 +36,8 @@ from database import (
     get_session,
     get_anime,
     get_episodes,
-    delete_session
+    delete_session,
+    update_total
 )
 
 
@@ -65,6 +66,48 @@ bot = Bot(
 
 
 dp = Dispatcher()
+
+
+async def _send_with_retry(send_coro_factory, max_retries: int = 5):
+    """Run a send coroutine factory with retries on Flood/TooManyRequests.
+
+    send_coro_factory: a zero-arg callable returning the coroutine to await (so we
+    can recreate it on each retry if needed).
+    """
+    attempt = 0
+    while True:
+        try:
+            return await send_coro_factory()
+        except Exception as e:
+            attempt += 1
+            # Try to get retry_after from exception attribute if present
+            retry_after = None
+            if hasattr(e, "retry_after"):
+                try:
+                    retry_after = int(getattr(e, "retry_after"))
+                except Exception:
+                    retry_after = None
+
+            # Fallback: parse 'retry after N' from message
+            if retry_after is None:
+                m = re.search(r"retry after (\d+)", str(e), re.I)
+                if m:
+                    retry_after = int(m.group(1))
+
+            # If we have a server-specified wait, respect it
+            if retry_after:
+                wait = retry_after + 1
+            else:
+                # exponential backoff base 2 with cap
+                wait = min(2 ** attempt, 60)
+
+            logging.warning("Send failed (attempt %d/%d): %s — waiting %s seconds", attempt, max_retries, e, wait)
+
+            if attempt >= max_retries:
+                logging.exception("Max retries reached while sending message")
+                raise
+
+            await asyncio.sleep(wait)
 
 
 
@@ -344,22 +387,55 @@ async def get_episode(
 
     session = get_session()
 
+
     if not session:
+
         await message.answer(
-            "❌ Aktiv anime yo‘q"
+            "❌ Aktiv anime yo'q"
         )
+
         return
+
 
 
     code = session[2]
 
+
     anime = get_anime(code)
 
 
-    # nechta qism borligini hisoblaymiz
-    old_episodes = get_episodes(code)
+    if not anime:
 
-    episode_number = len(old_episodes) + 1
+        await message.answer(
+            "❌ Anime topilmadi"
+        )
+
+        return
+
+
+
+    # Captiondan qism aniqlash
+
+    # Try multiple sources for episode detection: caption first, then
+    # video filename (some users put episode numbers in the file name).
+    episode = None
+    if message.caption:
+        episode = detect_episode(message.caption)
+
+    if episode is None:
+        # message.video may have file_name attribute
+        video_file_name = getattr(message.video, "file_name", None)
+        if video_file_name:
+            episode = detect_episode(video_file_name)
+
+
+    # Agar topilmasa ketma-ket
+
+    if not episode:
+
+        old = get_episodes(code)
+
+        episode = len(old) + 1
 
 
 
@@ -369,49 +445,49 @@ async def get_episode(
 
         anime[1],
 
-        episode_number
+        episode
 
     )
+
 
 
     add_episode(
-
         code,
-
-        episode_number,
-
         message.video.file_id,
-
-        caption
-
+        episode
     )
+
+
+    update_total(
+        code
+    )
+
 
 
     await message.answer(
-f"""
-✅ {episode_number}-qism saqlandi
 
-Anime kodi:
+f"""
+✅ {episode}-qism saqlandi
+
+📮 Anime:
+{anime[2]}
+
+🔢 Kod:
 {code}
 
-Yana qism yuboring.
-
+Yana yuboring.
 Tugatgach:
+
 /end
 """
+
     )
 
 
 
 
 
-# =========================
-# /END
-# =========================
-
-@dp.message(
-    Command("end")
-)
+@dp.message(Command("end"))
 async def finish_post(
     message: Message
 ):
@@ -428,7 +504,7 @@ async def finish_post(
     if not session:
 
         await message.answer(
-            "❌ Tayyor post yo'q"
+            "❌ Tayyor anime yo'q"
         )
 
         return
@@ -438,127 +514,111 @@ async def finish_post(
     code = session[2]
 
 
-    anime = get_anime(
-        code
-    )
+    anime = get_anime(code)
 
 
-    episodes = get_episodes(
-        code
-    )
-
-
-    if not anime:
-
-        await message.answer(
-            "❌ Anime topilmadi"
-        )
-
-        return
+    episodes = get_episodes(code)
 
 
 
     if not episodes:
 
         await message.answer(
-            "❌ Qismlar topilmadi"
+            "❌ Qismlar yo'q"
         )
 
         return
 
 
 
+    total = len(episodes)
+
+
+
     await message.answer(
+
 f"""
-📤 Kanalga yuborilmoqda...
+📤 Kanalga chiqarilmoqda
 
-🎬 Anime:
-{anime[2]}
+🎬 {anime[2]}
 
-🔢 Kodi:
+🔢 Kod:
 {anime[1]}
 
-📦 Qismlar:
-{len(episodes)}
+📦 Jami:
+{total} ta qism
 """
-    )
-
-
-
-    # =========================
-    # ASOSIY POST
-    # =========================
-
-    await bot.send_photo(
-
-        chat_id=CHANNEL_ID,
-
-        photo=anime[3],
-
-        caption=create_main_caption(
-
-            name=anime[2],
-
-            code=anime[1],
-
-            total=anime[4],
-
-            status=anime[5],
-
-            quality=anime[6],
-
-            genres=anime[7]
-
-        )
 
     )
 
 
-    await asyncio.sleep(2)
+
+    try:
 
 
-
-    # =========================
-    # QISMLAR
-    # =========================
+        # Asosiy post
 
 
-    for ep in episodes:
-
-
-        await bot.send_video(
-
+        await _send_with_retry(lambda: bot.send_photo(
             chat_id=CHANNEL_ID,
+            photo=anime[3],
+            caption=create_main_caption(anime[2], anime[1], total, anime[5], anime[6], anime[7]),
+        ))
 
-            video=ep[3],
-
-            caption=(
-
-                f"{anime[2]}\n"
-
-                f"{anime[1]} {ep[2]}-qism"
-
-            )
-
-        )
-
-
-        await asyncio.sleep(1)
+        await asyncio.sleep(3)
 
 
 
 
-    delete_session()
+        # Qismlar
+
+
+        for ep in episodes:
+
+
+            await _send_with_retry(lambda: bot.send_video(
+                chat_id=CHANNEL_ID,
+                video=ep[3],
+                caption=create_episode_caption(anime[2], anime[1], ep[2]),
+            ))
+
+            await asyncio.sleep(2)
 
 
 
-    await message.answer(
+
+        delete_session()
+
+
+
+        await message.answer(
+
 """
 ✅ Tayyor!
 
-Asosiy post va barcha qismlar kanalga joylandi.
+Asosiy post va barcha qismlar kanalga yuborildi.
 """
-    )
+
+        )
+
+
+
+    except Exception as e:
+
+
+        await message.answer(
+
+f"""
+❌ Kanalga yuborishda xato:
+
+{e}
+
+Tekshiring:
+- Bot kanalga admin qilinganmi?
+- CHANNEL_ID to'g'rimi?
+"""
+
+        )
 
 
 

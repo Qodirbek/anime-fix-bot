@@ -1,113 +1,108 @@
 # generator.py
 
-import random
 import sqlite3
+from config import DATABASE
 
 
-DB_NAME = "database.db"
+# =========================
+# DATABASE CONNECT
+# =========================
 
+def connect():
 
-def create_database():
-    """
-    Kodlar jadvalini yaratish
-    """
-    conn = sqlite3.connect(DB_NAME)
-    cur = conn.cursor()
-
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS anime_codes(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        code TEXT UNIQUE NOT NULL,
-        anime_name TEXT
+    return sqlite3.connect(
+        DATABASE
     )
-    """)
-
-    conn.commit()
-    conn.close()
 
 
-def get_used_codes():
-    """
-    Ishlatilgan kodlarni olish
-    """
-    conn = sqlite3.connect(DB_NAME)
+
+# =========================
+# KOD MAVJUDLIGINI TEKSHIRISH
+# =========================
+
+def code_exists(code):
+
+    conn = connect()
     cur = conn.cursor()
+
 
     cur.execute(
-        "SELECT code FROM anime_codes"
+        """
+        SELECT id
+        FROM anime
+        WHERE code=?
+        """,
+        (code,)
     )
 
-    data = cur.fetchall()
+
+    result = cur.fetchone()
+
 
     conn.close()
 
-    return [x[0] for x in data]
 
+    return result is not None
+
+
+
+
+# =========================
+# YANGI KOD GENERATOR
+# =========================
 
 def generate_code():
+
     """
-    #001 dan #999 gacha yangi kod yaratadi
+    #001 - #999 oralig'ida
+    bo'sh kod topadi
     """
 
-    create_database()
 
-    used = get_used_codes()
+    for number in range(1, 1000):
 
-
-    while True:
-
-        number = random.randint(1,999)
 
         code = f"#{number:03d}"
 
 
-        if code not in used:
+
+        if not code_exists(code):
+
             return code
 
 
 
-def save_code(code, anime_name):
-    """
-    Yangi anime kodini saqlash
-    """
-
-    conn = sqlite3.connect(DB_NAME)
-
-    cur = conn.cursor()
+    raise Exception(
+        "❌ Barcha anime kodlari band"
+    )
 
 
-    cur.execute("""
-    INSERT INTO anime_codes(code, anime_name)
-    VALUES(?,?)
-    """,
-    (
-        code,
+
+
+# =========================
+# KOD YARATISH
+# =========================
+
+def create_anime_code(
         anime_name
-    ))
+):
 
-
-    conn.commit()
-    conn.close()
-
-
-
-def create_anime_code(anime_name):
     """
-    Tayyor funksiya
-
     Ishlatish:
 
     code = create_anime_code(
-        "Takt opus qismati"
+        'Takt opus qismati'
     )
 
+    Natija:
+
+    #001
     """
+
+
 
     code = generate_code()
 
-    save_code(
-        code,
-        anime_name
-    )
+
 
     return code

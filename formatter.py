@@ -1,219 +1,132 @@
 # formatter.py
 
 import re
+import unicodedata
 
 
 
-# ==========================
-# MATN TOZALASH
-# ==========================
+# =========================
+# UNICODE NORMALIZER
+# formatter.py
+
+import re
+import unicodedata
 
 
-def clean_text(text):
+# =========================
+# UNICODE NORMALIZER
+# =========================
 
+
+def normalize_text(text):
     if not text:
         return ""
 
-    text = text.replace(
-        "\r",
-        ""
-    )
+    result = ""
+    for ch in text:
+        try:
+            # convert numeric-like unicode characters to digits
+            if ch.isdigit():
+                result += str(unicodedata.digit(ch))
+            else:
+                result += ch
+        except Exception:
+            result += ch
 
-    return text.strip()
-
-
-
-
-
-# ==========================
-# JANR FORMAT
-# ==========================
-
-
-def format_genres(genres):
-
-    if not genres:
-        return ""
-
-
-    genres = genres.replace(
-        ",",
-        " "
-    )
-
-
-    words = genres.split()
-
-
-    result=[]
-
-
-    for word in words:
-
-        word=word.strip()
-
-
-        if word:
-
-            if not word.startswith("#"):
-
-                word="#"+word
-
-
-            result.append(word)
+    return result.lower()
 
 
 
-    return " ".join(result)
-
-
-
-
-
-# ==========================
-# QISM ANIQLASH
-# ==========================
+# =========================
+# EPISODE ANIQLASH
+# =========================
 
 
 def detect_episode(text):
-
     if not text:
+        return None
 
-        return 1
+    text = normalize_text(text)
 
+    # normalize dash variants
+    text = text.replace("—", "-")
+    text = text.replace("–", "-")
 
+    # Try bracketed formats first: [24], [24-qism], (24)
+    m = re.search(r"[\[\(]\s*(\d{1,3})\s*(?:[-–—_]\s*[a-zа-яёқмисгёй-]+)?[\]\)]", text, re.I)
+    if m:
+        return int(m.group(1))
 
-    patterns=[
-
-        r"(\d+)\s*[-]?\s*qism",
-
-        r"qism\s*(\d+)",
-
-        r"episode\s*(\d+)",
-
-        r"ep\s*(\d+)",
-
-        r"#(\d+)"
-
+    # Common labeled formats: 24-qism, 24 qism, qism 24, ep 24, episode:24, #24
+    patterns = [
+        r"(\d{1,3})\s*[-_ ]+\s*(?:q(?:is)?m|қисм|серия|ep|episode|part)\b",
+        r"(?:q(?:is)?m|қисм|серия|ep|episode|part)\s*[:\-]?\s*(\d{1,3})\b",
+        r"#\s*(\d{1,3})\b",
+        r"(\d{1,3})\s*/\s*\d{1,3}",
     ]
 
-
-
     for pattern in patterns:
+        m = re.search(pattern, text, re.I)
+        if m:
+            try:
+                num = int(m.group(1))
+            except Exception:
+                continue
+            if num > 0:
+                return num
 
+    # Fallback: any small number not part of a longer digit sequence
+    # Use digit lookaround to catch numbers in filenames like video_24.mp4
+    for m in re.finditer(r"(?<!\d)(\d{1,3})(?!\d)", text):
+        num = int(m.group(1))
+        # ignore common video resolution numbers
+        if num in (240, 360, 480, 720, 1080, 1440, 2160):
+            continue
+        if 0 < num < 1000:
+            return num
 
-        result=re.search(
-
-            pattern,
-
-            text,
-
-            re.IGNORECASE
-
-        )
-
-
-        if result:
-
-            return int(
-                result.group(1)
-            )
-
-
-
-    return 1
-
+    return None
 
 
 
-
-
-# ==========================
-# ASOSIY POST PARSE
-# ==========================
+# =========================
+# MAIN POST PARSER
+# =========================
 
 
 def parse_main_post(text):
+    if not text:
+        return {}
 
+    text = normalize_text(text)
 
-    data={}
+    data = {
+        "total": 0,
+        "status": "Tugallangan",
+        "quality": "720p,1080p",
+        "genres": "",
+    }
 
+    total = re.search(r"(jami|umumiy|bolak|bo.lak).*?(\d+)", text)
+    if total:
+        try:
+            data["total"] = int(total.group(2))
+        except Exception:
+            pass
 
-    lines=text.split("\n")
+    status = re.search(r"(holati|status)\s*[:\-]\s*(.+)", text)
+    if status:
+        data["status"] = status.group(2).strip()
 
+    quality = re.search(r"(sifat|quality)\s*[:\-]\s*(.+)", text)
+    if quality:
+        data["quality"] = quality.group(2).strip()
 
-
-    if lines:
-
-        data["name"]=lines[0].strip()
-
-
-
-    for line in lines:
-
-
-        line=line.strip()
-
-
-
-        if "Jami" in line:
-
-            nums=re.findall(
-                r"\d+",
-                line
-            )
-
-
-            if nums:
-
-                data["total"]=int(
-                    nums[0]
-                )
-
-
-
-        elif "Holati" in line:
-
-            data["status"]=line.split(":")[-1].strip()
-
-
-
-        elif "Sifat" in line:
-
-            data["quality"]=line.split(":")[-1].strip()
-
-
-
-        elif "Janr" in line:
-
-            data["genres"]=line.split(":")[-1].strip()
-
-
-
-        elif "KODI" in line:
-
-            code=re.search(
-                r"#\d+",
-                line
-            )
-
-            if code:
-
-                data["code"]=code.group()
-
-
+    genres = re.search(r"(janr|genre)\s*[:\-]\s*(.+)", text)
+    if genres:
+        data["genres"] = genres.group(2).strip()
 
     return data
-
-
-
-
-
-
-
-# ==========================
-# ASOSIY POST CAPTION
-# ==========================
 
 
 def create_main_caption(
@@ -233,17 +146,12 @@ def create_main_caption(
 ):
 
 
-    genres=format_genres(
-        genres
-    )
+    return f"""
+📮 Anime KODI: {code}
 
-
-
-    caption=f"""
-📮 {name} {code}
 
 ╭──────────────────╮
-├ Anime KODI: {code}
+├ Nomi: {name}
 ├ Jami bo‘lak: {total}
 ├ Holati: 🔹{status}
 ├ Sifat: {quality}
@@ -252,17 +160,13 @@ def create_main_caption(
 """
 
 
-    return caption.strip()
 
 
 
 
-
-
-
-# ==========================
-# QISM CAPTION
-# ==========================
+# =========================
+# EPISODE CAPTION
+# =========================
 
 
 def create_episode_caption(
@@ -276,74 +180,70 @@ def create_episode_caption(
 ):
 
 
-    caption=f"""
+    return f"""
+
 {name}
-{code} {episode}-qism
+
+📺 Anime KODI: {code}
+
+🎬 {episode}-qism
+
 """
 
 
-    return caption.strip()
 
 
 
+# =========================
+# UNIVERSAL CAPTION
+# =========================
 
-
-
-
-# ==========================
-# VIDEO NOMI TOZALASH
-# ==========================
-
-
-def clean_episode_name(text):
-
-
-    if not text:
-
-        return ""
-
-
-
-    text=text.replace(
-        "_",
-        " "
-    )
-
-
-    text=text.replace(
-        ".",
-        " "
-    )
-
-
-    return text.strip()
 
 def create_caption(
+
         name,
+
         code,
+
         episode=None,
+
         total=0,
+
         status="Tugallangan",
+
         quality="720p,1080p",
+
         genres=""
+
 ):
 
-    # Qism uchun
-    if episode is not None:
+
+    if episode:
+
 
         return create_episode_caption(
+
             name,
+
             code,
+
             episode
+
         )
 
 
-    # Asosiy post uchun
     return create_main_caption(
+
         name,
+
         code,
+
         total,
+
         status,
+
         quality,
+
         genres
+
     )
