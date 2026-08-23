@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 *.db
+database.db
 venv/
 .venv/
 .idea/
