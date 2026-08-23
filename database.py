@@ -1,182 +1,261 @@
-"""Database utilities for the Anime Poster Bot.
-
-Provides simple SQLite-backed functions used by `bot.py`.
-
-Design goals:
-- Parameterized SQL to avoid injection
-- Context managers for safe commits/rollbacks
-- Backwards-compatible migration for older `episodes` schema
+"""
+Database utilities for the Anime Poster Bot (PostgreSQL version).
 """
 
-import sqlite3
 import logging
-from config import DATABASE
+import os
+from contextlib import contextmanager
+from typing import Any, List, Optional, Tuple
+import psycopg2
+
+try:
+    from config import DATABASE_URL
+except ImportError:
+    DATABASE_URL = os.getenv("DATABASE_URL")
 
 logger = logging.getLogger(__name__)
 
 
 def connect():
-    return sqlite3.connect(DATABASE, timeout=30)
+    """PostgreSQL bazasiga ulanish yaratish."""
+    if not DATABASE_URL:
+        raise ValueError("DATABASE_URL muhit o'zgaruvchisi topilmadi!")
+    return psycopg2.connect(DATABASE_URL)
 
 
-def create_tables():
-    """Create required tables and apply safe migrations for older DBs."""
-    with connect() as conn:
+@contextmanager
+def get_db():
+    """Tranzaksiyalarni boshqaruvchi context manager."""
+    conn = connect()
+    try:
+        yield conn
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Database error: {e}")
+        raise
+    finally:
+        conn.close()
+
+
+def create_tables() -> None:
+    """Jadvallarni yaratish va migratsiyalarni bajarish."""
+    with get_db() as conn:
         cur = conn.cursor()
 
-        # Anime table
+        # Anime jadvali
         cur.execute(
             """
-            CREATE TABLE IF NOT EXISTS anime(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                code TEXT UNIQUE,
+            CREATE TABLE IF NOT EXISTS anime (
+                id SERIAL PRIMARY KEY,
+                code VARCHAR(50) UNIQUE NOT NULL,
                 name TEXT,
                 image TEXT,
                 total INTEGER DEFAULT 0,
-                status TEXT,
-                quality TEXT,
+                status TEXT DEFAULT 'Tugallangan',
+                quality TEXT DEFAULT '720p, 1080p',
                 genres TEXT
             )
             """
         )
 
-        # Episodes table (ensure includes `episode` column)
+        # Episodes jadvali
         cur.execute(
             """
-            CREATE TABLE IF NOT EXISTS episodes(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                anime_code TEXT,
+            CREATE TABLE IF NOT EXISTS episodes (
+                id SERIAL PRIMARY KEY,
+                anime_code VARCHAR(50) NOT NULL,
                 episode INTEGER,
-                file_id TEXT,
+                file_id TEXT NOT NULL,
                 caption TEXT,
-                posted INTEGER DEFAULT 0
+                posted INTEGER DEFAULT 0,
+                FOREIGN KEY (anime_code) REFERENCES anime(code) ON DELETE CASCADE
             )
             """
         )
 
-        # Sessions table (single-row current session)
+        # Sessions jadvali
         cur.execute(
             """
-            CREATE TABLE IF NOT EXISTS sessions(
-                id INTEGER PRIMARY KEY,
-                admin_id INTEGER,
-                anime_code TEXT,
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                admin_id BIGINT,
+                anime_code VARCHAR(50),
                 step TEXT
             )
             """
         )
 
-        # Safe migration: if episodes table exists but missing `episode`, add it
+        # Migratsiya: epizod ustunini xavfsiz tekshirish va qo'shish
         try:
-            cur.execute("PRAGMA table_info(episodes)")
-            cols = [r[1] for r in cur.fetchall()]
-            if "episode" not in cols:
-                logger.info("Migrating episodes table: adding 'episode' column")
-                cur.execute("ALTER TABLE episodes ADD COLUMN episode INTEGER")
-
-                # Populate episode sequentially by id
-                cur.execute("SELECT id FROM episodes ORDER BY id ASC")
-                rows = cur.fetchall()
-                for idx, row in enumerate(rows, start=1):
-                    cur.execute("UPDATE episodes SET episode=? WHERE id=?", (idx, row[0]))
+            cur.execute(
+                """
+                ALTER TABLE episodes 
+                ADD COLUMN IF NOT EXISTS episode INTEGER;
+                """
+            )
         except Exception:
-            logger.exception("Failed to run episodes table migration")
+            logger.exception("Episodes jadvali migratsiyasida xatolik")
 
 
-def add_anime(code, name, image, total, status, quality, genres):
-    with connect() as conn:
+def add_anime(
+    code: str,
+    name: str,
+    image: str,
+    total: int = 0,
+    status: str = "Tugallangan",
+    quality: str = "720p, 1080p",
+    genres: str = "",
+) -> bool:
+    """Anime ma'lumotlarini qo'shish yoki yangilash."""
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO anime (code, name, image, total, status, quality, genres)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(code) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    image = EXCLUDED.image,
+                    total = EXCLUDED.total,
+                    status = EXCLUDED.status,
+                    quality = EXCLUDED.quality,
+                    genres = EXCLUDED.genres
+                """,
+                (str(code), name, image, total, status, quality, genres),
+            )
+        return True
+    except Exception as e:
+        logger.error(f"Failed to add anime #{code}: {e}")
+        return False
+
+
+def get_anime(code: str) -> Optional[Tuple[Any, ...]]:
+    """Kodi bo'yicha anime ma'lumotlarini olish."""
+    with get_db() as conn:
         cur = conn.cursor()
         cur.execute(
-            """
-            INSERT INTO anime (code, name, image, total, status, quality, genres)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (code, name, image, total, status, quality, genres),
+            "SELECT id, code, name, image, total, status, quality, genres FROM anime WHERE code = %s",
+            (str(code),),
         )
-
-
-def get_anime(code):
-    with connect() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM anime WHERE code=?", (code,))
         return cur.fetchone()
 
 
-def add_episode(code, video_id, episode=None):
-    """Insert an episode record.
-
-    Args:
-        code (str): anime code
-        video_id (str): Telegram file_id for the video
-        episode (int, optional): episode number; if omitted, use next sequential
-
-    Returns:
-        int: episode number inserted
-    """
-    with connect() as conn:
+def add_episode(
+    code: str, video_id: str, episode: Optional[int] = None
+) -> int:
+    """Qism (epizod) ma'lumotlarini bazaga saqlash."""
+    str_code = str(code)
+    with get_db() as conn:
         cur = conn.cursor()
 
         if episode is None:
-            cur.execute("SELECT COUNT(*) FROM episodes WHERE anime_code=?", (code,))
+            cur.execute(
+                "SELECT COUNT(*) FROM episodes WHERE anime_code = %s",
+                (str_code,),
+            )
             ep_number = cur.fetchone()[0] + 1
         else:
             ep_number = int(episode)
 
-        caption = f"{code} {ep_number}-qism"
+        caption = f"{str_code} {ep_number}-qism"
 
         cur.execute(
-            "INSERT INTO episodes (anime_code, episode, file_id, caption) VALUES (?, ?, ?, ?)",
-            (code, ep_number, video_id, caption),
+            """
+            INSERT INTO episodes (anime_code, episode, file_id, caption)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (str_code, ep_number, video_id, caption),
         )
 
     try:
-        update_total(code)
+        update_total(str_code)
     except Exception:
         logger.exception("Failed to update total after adding episode")
 
     return ep_number
 
 
-def get_episodes(code):
-    with connect() as conn:
+def get_episodes(code: str) -> List[Tuple[Any, ...]]:
+    """Anime kodi bo'yicha barcha qismlarni tartib bilan olish."""
+    with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT * FROM episodes WHERE anime_code=? ORDER BY episode ASC", (code,))
+        cur.execute(
+            "SELECT id, anime_code, episode, file_id, caption, posted FROM episodes WHERE anime_code = %s ORDER BY episode ASC",
+            (str(code),),
+        )
         return cur.fetchall()
 
 
-def mark_posted(ep_id):
-    with connect() as conn:
-        cur = conn.cursor()
-        cur.execute("UPDATE episodes SET posted=1 WHERE id=?", (ep_id,))
+def mark_posted(ep_id: int) -> bool:
+    """Qismni chop etilgan deb belgilash."""
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE episodes SET posted = 1 WHERE id = %s", (ep_id,)
+            )
+        return True
+    except Exception as e:
+        logger.error(f"Failed to mark episode {ep_id} as posted: {e}")
+        return False
 
 
-def save_session(admin_id, code, step):
-    with connect() as conn:
+def save_session(admin_id: int, code: str, step: str) -> bool:
+    """Admin sessiyasini saqlash yoki yangilash."""
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO sessions (id, admin_id, anime_code, step)
+                VALUES (1, %s, %s, %s)
+                ON CONFLICT(id) DO UPDATE SET
+                    admin_id = EXCLUDED.admin_id,
+                    anime_code = EXCLUDED.anime_code,
+                    step = EXCLUDED.step
+                """,
+                (admin_id, str(code), step),
+            )
+        return True
+    except Exception as e:
+        logger.error(f"Failed to save session: {e}")
+        return False
+
+
+def get_session() -> Optional[Tuple[Any, ...]]:
+    """Aktiv sessiya holatini olish."""
+    with get_db() as conn:
         cur = conn.cursor()
         cur.execute(
-            "INSERT OR REPLACE INTO sessions (id, admin_id, anime_code, step) VALUES (1, ?, ?, ?)",
-            (admin_id, code, step),
+            "SELECT id, admin_id, anime_code, step FROM sessions WHERE id = 1"
         )
-
-
-def get_session():
-    with connect() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM sessions WHERE id=1")
         return cur.fetchone()
 
 
-def delete_session():
-    with connect() as conn:
-        cur = conn.cursor()
-        cur.execute("DELETE FROM sessions")
+def delete_session() -> bool:
+    """Sessiyani o'chirish."""
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM sessions WHERE id = 1")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to delete session: {e}")
+        return False
 
 
-def update_total(code):
-    """Recalculate and update the `total` field on the `anime` row."""
-    with connect() as conn:
+def update_total(code: str) -> int:
+    """Anime qismlari sonini qayta hisoblab yangilash."""
+    str_code = str(code)
+    with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM episodes WHERE anime_code=?", (code,))
+        cur.execute(
+            "SELECT COUNT(*) FROM episodes WHERE anime_code = %s", (str_code,)
+        )
         total = cur.fetchone()[0]
-        cur.execute("UPDATE anime SET total=? WHERE code=?", (total, code))
+        cur.execute(
+            "UPDATE anime SET total = %s WHERE code = %s", (total, str_code)
+        )
     return total
