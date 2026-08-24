@@ -1,108 +1,51 @@
 # generator.py
 
-import sqlite3
-from config import DATABASE
-
-
-# =========================
-# DATABASE CONNECT
-# =========================
-
-def connect():
-
-    return sqlite3.connect(
-        DATABASE
-    )
-
+from database import get_anime
 
 
 # =========================
 # KOD MAVJUDLIGINI TEKSHIRISH
 # =========================
 
-def code_exists(code):
-
-    conn = connect()
-    cur = conn.cursor()
-
-
-    cur.execute(
-        """
-        SELECT id
-        FROM anime
-        WHERE code=?
-        """,
-        (code,)
-    )
-
-
-    result = cur.fetchone()
-
-
-    conn.close()
-
-
-    return result is not None
-
-
+def code_exists(code: str) -> bool:
+    """
+    Kodu PostgreSQL bazasida mavjudligini tekshirish.
+    """
+    return get_anime(code) is not None
 
 
 # =========================
 # YANGI KOD GENERATOR
 # =========================
 
-def generate_code():
-
+def generate_code() -> str:
     """
     #001 - #999 oralig'ida
-    bo'sh kod topadi
+    bo'sh kod topadi.
     """
-
-
     for number in range(1, 1000):
-
-
         code = f"#{number:03d}"
 
-
-
         if not code_exists(code):
-
             return code
 
-
-
-    raise Exception(
-        "❌ Barcha anime kodlari band"
-    )
-
-
+    raise Exception("❌ Barcha anime kodlari band")
 
 
 # =========================
 # KOD YARATISH
 # =========================
 
-def create_anime_code(
-        anime_name
-):
-
+def create_anime_code(anime_name: str) -> str:
     """
-    Ishlatish:
+    Yangi anime uchun kod yaratadi.
 
-    code = create_anime_code(
-        'Takt opus qismati'
-    )
+    Ishlatish:
+    code = create_anime_code('Takt opus qismati')
 
     Natija:
-
     #001
     """
-
-
-
     code = generate_code()
-
-
 
     return code
